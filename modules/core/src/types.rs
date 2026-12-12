@@ -324,10 +324,15 @@ pub struct ValidatedArb {
 pub struct SimulationResult {
     /// `true` if the transaction executed without reverting.
     pub success: bool,
-    /// Profit realised in the simulation, in wei. Zero on revert.
-    pub profit_wei: U256,
-    /// Gas consumed by the simulated transaction.
+    /// Profit realised in the simulation, after repaying the flash loan and
+    /// its premium, in raw units of the borrowed token. Zero on revert.
+    pub profit: U256,
+    /// Gas the transaction would use: intrinsic and calldata gas plus the
+    /// simulated execution gas.
     pub gas_used: u64,
+    /// Size of the unsigned transaction that would be sent, in bytes, for
+    /// pricing rollup data fees with a [`GasModel`](crate::GasModel).
+    pub unsigned_tx_size: usize,
     /// Decoded revert reason when `success` is `false`.
     pub revert_reason: Option<String>,
 }
