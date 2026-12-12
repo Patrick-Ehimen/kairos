@@ -9,9 +9,9 @@
 //! 2. **Screen** each cycle on marginal rates: it can only be profitable if
 //!    the product of after-fee spot rates exceeds 1.
 //! 3. **Size** survivors with the pools' exact integer quotes, finding the
-//!    input that maximizes gross profit.
-//! 4. **Price** the route in wei: profit is converted to the wrapped native
-//!    token and the transaction's fee is subtracted. The fee comes from the
+//!    input that maximizes profit after the flash-loan premium.
+//! 4. **Price** the route in wei: profit after the premium is converted to
+//!    the wrapped native token and the transaction's fee is subtracted. The fee comes from the
 //!    chain's [`GasModel`], given the profile's execution-gas estimate and
 //!    the size of the exact `executeArb` transaction the route would send,
 //!    so rollup L1 data fees are included.
@@ -27,11 +27,12 @@ mod sizing;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloy::consensus::{SignableTransaction, TxEip1559};
 use alloy::primitives::aliases::U24;
-use alloy::primitives::{Address, I256, TxKind, U256};
-use kairos_core::executor::execute_arb_calldata;
-use kairos_core::{ArbHop, ArbOpportunity, ChainProfile, GasEstimates, GasModel, SwapStep};
+use alloy::primitives::{Address, I256, U256};
+use kairos_core::executor::{execute_arb_calldata, worst_case_unsigned_tx_size};
+use kairos_core::{
+    ArbHop, ArbOpportunity, ChainProfile, FlashLoanFee, GasEstimates, GasModel, SwapStep,
+};
 use kairos_dex::{AnyPool, Pool};
 use kairos_state::StateSnapshot;
 use serde::Deserialize;
@@ -94,13 +95,15 @@ impl Detector {
     }
 
     /// Profitable cycles through any pool in `changed`, most profitable
-    /// first. `fees` prices each route's transaction; opportunities whose
-    /// net profit is below `min_profit_wei` are dropped.
+    /// first. `fees` prices each route's transaction and `flash_loan` its
+    /// borrowing; opportunities whose net profit is below `min_profit_wei`
+    /// are dropped.
     pub fn detect(
         &self,
         snapshot: &StateSnapshot,
         changed: &[Address],
         fees: &impl GasModel,
+        flash_loan: FlashLoanFee,
     ) -> Vec<ArbOpportunity> {
         let adjacency = Adjacency::new(snapshot);
         let mut found: Vec<ArbOpportunity> = cycles_through(
@@ -112,7 +115,7 @@ impl Detector {
         )
         .into_iter()
         .filter(|cycle| spot_log_return(snapshot, cycle).is_some_and(|r| r > 0.0))
-        .filter_map(|cycle| self.price(snapshot, &cycle, fees))
+        .filter_map(|cycle| self.price(snapshot, &cycle, fees, flash_loan))
         .filter(|o| o.net_profit_wei >= self.min_profit_wei)
         .collect();
         found.sort_by(|a, b| b.net_profit_wei.cmp(&a.net_profit_wei));
@@ -124,10 +127,12 @@ impl Detector {
         snapshot: &StateSnapshot,
         cycle: &[Hop],
         fees: &impl GasModel,
+        flash_loan: FlashLoanFee,
     ) -> Option<ArbOpportunity> {
-        let amounts = sizing::optimal(snapshot, cycle)?;
+        let amounts = sizing::optimal(snapshot, cycle, flash_loan)?;
         let start = cycle[0].token_in;
-        let gross = amounts[amounts.len() - 1] - amounts[0];
+        let borrowed = amounts[0];
+        let profit = sizing::net_of_loan(amounts[amounts.len() - 1], borrowed, flash_loan);
 
         let mut hops = Vec::with_capacity(cycle.len());
         let mut total_gas = self.gas.route_overhead();
@@ -147,7 +152,8 @@ impl Detector {
             });
         }
 
-        let profit_wei = self.to_native(snapshot, start, gross)?;
+        let profit_wei = self.to_native(snapshot, start, profit)?;
+        let flash_loan_fee_wei = self.to_native(snapshot, start, flash_loan.premium(borrowed))?;
         let fee = fees.fee(total_gas, self.unsigned_tx_size(&hops, amounts[0]));
         let net_profit_wei = profit_wei.checked_sub(fee.total())?;
         let pools: Vec<String> = cycle.iter().map(|h| h.pool.to_string()).collect();
@@ -155,6 +161,7 @@ impl Detector {
             id: format!("{}:{}", snapshot.block(), pools.join(">")),
             hops,
             total_profit_wei: profit_wei,
+            flash_loan_fee_wei,
             total_gas,
             fee,
             net_profit_wei,
@@ -166,9 +173,8 @@ impl Detector {
     }
 
     /// Size of the unsigned `executeArb` transaction for `hops`, borrowing
-    /// `amount_in` of the first hop's input token. Sized for the worst case:
-    /// nonce, gas limit and fee fields at their widest, so the estimate is
-    /// never short.
+    /// `amount_in` of the first hop's input token, with every variable field
+    /// at its widest so the estimate is never short.
     fn unsigned_tx_size(&self, hops: &[ArbHop], amount_in: U256) -> usize {
         // Every family the detector prices is encoded by the executor, so
         // steps carry no calldata of their own.
@@ -184,18 +190,7 @@ impl Detector {
             })
             .collect();
         let input = execute_arb_calldata(&steps, hops[0].token_in, amount_in, U256::MAX, U256::MAX);
-        TxEip1559 {
-            chain_id: self.chain_id,
-            nonce: u64::MAX,
-            gas_limit: u64::MAX,
-            max_fee_per_gas: u128::MAX,
-            max_priority_fee_per_gas: u128::MAX,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            access_list: Default::default(),
-            input,
-        }
-        .payload_len_for_signature()
+        worst_case_unsigned_tx_size(self.chain_id, input)
     }
 
     /// Gas of one hop, including initialized ticks crossed for

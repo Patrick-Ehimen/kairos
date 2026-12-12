@@ -64,3 +64,13 @@ jobs:
 
       - name: Tests
         run: forge test -vvv
+
+      # kairos-sim embeds the simulator's init code; it must match the source.
+      - name: Simulator artifact is current
+        working-directory: .
+        run: |
+          bash scripts/export_sim_artifact.sh
+          git diff --exit-code -- modules/sim/artifacts || {
+            echo "::error::modules/sim/artifacts is stale: run scripts/export_sim_artifact.sh and commit"
+            exit 1
+          }

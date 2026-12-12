@@ -10,3 +10,9 @@ repository.workspace = true
 kairos-core.workspace = true
 kairos-dex.workspace = true
 kairos-state.workspace = true
+alloy.workspace = true
+
+[dev-dependencies]
+kairos-detector.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true

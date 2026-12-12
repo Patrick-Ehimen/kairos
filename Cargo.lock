@@ -2739,9 +2739,13 @@ dependencies = [
 name = "kairos-sim"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "kairos-core",
+ "kairos-detector",
  "kairos-dex",
  "kairos-state",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

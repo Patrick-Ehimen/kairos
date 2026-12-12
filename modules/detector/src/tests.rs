@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, U256};
 use kairos_core::{
-    ChainProfile, ExecutionFees, GasEstimates, OpStackFees, OperatorFee, PoolTier, ProtocolId,
+    ChainProfile, ExecutionFees, FlashLoanConfig, FlashLoanFee, GasEstimates, OpStackFees,
+    OperatorFee, PoolTier, ProtocolId,
 };
 use kairos_dex::math::tick_math::get_sqrt_ratio_at_tick;
 use kairos_dex::{AnyPool, ConcentratedLiquidityPool, ConstantProductPool, TickLiquidity};
@@ -22,6 +23,9 @@ fn profile() -> ChainProfile {
         chain_id: 1,
         multicall3: Address::ZERO,
         wrapped_native: WETH,
+        flash_loan: FlashLoanConfig::AaveV3 {
+            pool: Address::repeat_byte(0xaa),
+        },
         data_fee: None,
         gas: GasEstimates {
             tx_base: 21_000,
@@ -97,6 +101,10 @@ fn usdc_weth_cl(byte: u8) -> AnyPool {
 /// Fees with a zero gas price, so net profit equals gross.
 const FREE: ExecutionFees = ExecutionFees { gas_price_wei: 0 };
 
+/// A lender that charges nothing, so tests about pricing and gas are not
+/// muddied by the premium. The premium has its own tests below.
+const NO_LOAN_FEE: FlashLoanFee = FlashLoanFee::ZERO;
+
 fn snapshot(pools: Vec<AnyPool>) -> StateSnapshot {
     StateSnapshot::from_pools(1, 100, pools.into_iter().map(|p| (p, PoolTier::Hot)))
 }
@@ -112,7 +120,7 @@ fn gross_in_start_token(o: &ArbOpportunity) -> U256 {
 #[test]
 fn finds_two_pool_arb_on_one_pair() {
     let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
-    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE);
+    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE);
     assert_eq!(found.len(), 1, "{found:#?}");
     let o = &found[0];
 
@@ -130,7 +138,7 @@ fn finds_two_pool_arb_on_one_pair() {
 #[test]
 fn chosen_size_is_the_profit_maximum() {
     let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
-    let o = &detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE)[0];
+    let o = &detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)[0];
     let cycle: Vec<Hop> = o
         .hops
         .iter()
@@ -155,7 +163,7 @@ fn no_arb_when_spread_is_inside_fees() {
     let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2010)]);
     assert!(
         detector(DetectorConfig::default())
-            .detect(&snap, &all(&snap), &FREE)
+            .detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)
             .is_empty()
     );
 }
@@ -164,20 +172,25 @@ fn no_arb_when_spread_is_inside_fees() {
 fn gas_price_and_min_profit_filter() {
     let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
     let d = detector(DetectorConfig::default());
-    let gross = d.detect(&snap, &all(&snap), &FREE)[0].total_profit_wei;
+    let gross = d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)[0].total_profit_wei;
 
     // Gas that costs more than the gross profit.
     let gas_price_wei = (gross / U256::from(251_000u64) + U256::from(1)).to::<u128>();
     assert!(
-        d.detect(&snap, &all(&snap), &ExecutionFees { gas_price_wei })
-            .is_empty()
+        d.detect(
+            &snap,
+            &all(&snap),
+            &ExecutionFees { gas_price_wei },
+            NO_LOAN_FEE
+        )
+        .is_empty()
     );
 
     let d = detector(DetectorConfig {
         min_profit_wei: gross + U256::from(1),
         ..Default::default()
     });
-    assert!(d.detect(&snap, &all(&snap), &FREE).is_empty());
+    assert!(d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE).is_empty());
 }
 
 #[test]
@@ -188,10 +201,10 @@ fn only_cycles_through_changed_pools() {
         usdc_weth(3, 2000),
     ]);
     let d = detector(DetectorConfig::default());
-    assert!(d.detect(&snap, &[], &FREE).is_empty());
+    assert!(d.detect(&snap, &[], &FREE, NO_LOAN_FEE).is_empty());
 
     // Only pool 1 changed: the 1<>2 cycle, not the equally good 3<>2 one.
-    let found = d.detect(&snap, &[Address::repeat_byte(1)], &FREE);
+    let found = d.detect(&snap, &[Address::repeat_byte(1)], &FREE, NO_LOAN_FEE);
     assert_eq!(found.len(), 1);
     assert!(
         found[0]
@@ -201,7 +214,7 @@ fn only_cycles_through_changed_pools() {
     );
 
     // All changed: both cycles through the mispriced pool, best first.
-    let found = d.detect(&snap, &all(&snap), &FREE);
+    let found = d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE);
     assert_eq!(found.len(), 2);
     assert!(found[0].net_profit_wei >= found[1].net_profit_wei);
 }
@@ -210,7 +223,7 @@ fn only_cycles_through_changed_pools() {
 fn concentrated_and_constant_product_arb_counts_tick_gas() {
     // The concentrated pool sits near 2000; the constant-product pool at 2060.
     let snap = snapshot(vec![usdc_weth_cl(1), usdc_weth(2, 2060)]);
-    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE);
+    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE);
     assert_eq!(found.len(), 1, "{found:#?}");
     let o = &found[0];
     let cl_hop = o
@@ -229,7 +242,7 @@ fn non_native_start_token_is_valued_in_wei() {
         start_tokens: vec![USDC],
         ..Default::default()
     })
-    .detect(&snap, &all(&snap), &FREE);
+    .detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE);
     assert_eq!(found.len(), 1);
     let o = &found[0];
     assert_eq!(o.hops[0].token_in, USDC);
@@ -254,9 +267,12 @@ fn triangle_needs_three_hops() {
         max_hops: 2,
         ..Default::default()
     });
-    assert!(two.detect(&snap, &all(&snap), &FREE).is_empty());
+    assert!(
+        two.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)
+            .is_empty()
+    );
 
-    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE);
+    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE);
     assert_eq!(found.len(), 1, "{found:#?}");
     let path: Vec<_> = found[0].hops.iter().map(|h| h.token_in).collect();
     assert_eq!(path, vec![WETH, USDC, DAI]);
@@ -283,7 +299,7 @@ fn op_stack_l1_data_fee_is_charged() {
     let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
     let d = detector(DetectorConfig::default());
     let fees = op_stack(6_000_000);
-    let o = &d.detect(&snap, &all(&snap), &fees)[0];
+    let o = &d.detect(&snap, &all(&snap), &fees, NO_LOAN_FEE)[0];
     assert_eq!(
         o.fee.execution_wei,
         U256::from(o.total_gas) * U256::from(6_000_000u64)
@@ -307,7 +323,8 @@ fn longer_routes_pay_more_l1_data_fee() {
         usdc_weth(4, 2040),
     ];
     let snap = snapshot(pools);
-    let found = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &op_stack(0));
+    let found =
+        detector(DetectorConfig::default()).detect(&snap, &all(&snap), &op_stack(0), NO_LOAN_FEE);
     let l1 = |hops: usize| {
         found
             .iter()
@@ -316,4 +333,68 @@ fn longer_routes_pay_more_l1_data_fee() {
             .unwrap()
     };
     assert!(l1(3) > l1(2));
+}
+
+fn loan_fee(bps: u64) -> FlashLoanFee {
+    FlashLoanFee::from_bps(bps).unwrap()
+}
+
+fn cycle_of(o: &ArbOpportunity) -> Vec<Hop> {
+    o.hops
+        .iter()
+        .map(|h| Hop {
+            pool: h.pool_address,
+            token_in: h.token_in,
+            token_out: h.token_out,
+        })
+        .collect()
+}
+
+#[test]
+fn flash_loan_premium_is_subtracted_from_profit() {
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
+    let d = detector(DetectorConfig::default());
+    let fee = loan_fee(5);
+    let o = &d.detect(&snap, &all(&snap), &FREE, fee)[0];
+
+    let borrowed = o.hops[0].amount_in;
+    let premium = fee.premium(borrowed);
+    assert!(premium > U256::ZERO);
+    assert_eq!(o.flash_loan_fee_wei, premium);
+    assert_eq!(o.total_profit_wei, gross_in_start_token(o) - premium);
+    assert_eq!(o.net_profit_wei, o.total_profit_wei);
+
+    let free = &d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)[0];
+    assert_eq!(free.flash_loan_fee_wei, U256::ZERO);
+    assert!(o.total_profit_wei < free.total_profit_wei);
+}
+
+#[test]
+fn premium_above_the_edge_kills_the_arb() {
+    // Marginal edge: 2020/2000 × 0.997² ≈ 1.0039, about 39 bps.
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2020)]);
+    let d = detector(DetectorConfig::default());
+    assert_eq!(d.detect(&snap, &all(&snap), &FREE, loan_fee(30)).len(), 1);
+    assert!(d.detect(&snap, &all(&snap), &FREE, loan_fee(40)).is_empty());
+}
+
+#[test]
+fn premium_shrinks_the_optimal_size_to_the_net_maximum() {
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
+    let d = detector(DetectorConfig::default());
+    let fee = loan_fee(50);
+    let o = &d.detect(&snap, &all(&snap), &FREE, fee)[0];
+    let free = &d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)[0];
+    // A premium is a marginal cost, so the best loan is smaller.
+    assert!(o.hops[0].amount_in < free.hops[0].amount_in);
+
+    // And the chosen size maximizes profit after the premium.
+    let cycle = cycle_of(o);
+    let net = |x: U256| sizing::quote(&snap, &cycle, x).map(|a| sizing::net_of_loan(a[2], x, fee));
+    let x = o.hops[0].amount_in;
+    let best = net(x).unwrap();
+    for delta in [U256::from(1), x / U256::from(1000), x / U256::from(10)] {
+        assert!(net(x + delta).unwrap() <= best);
+        assert!(net(x - delta).unwrap() <= best);
+    }
 }

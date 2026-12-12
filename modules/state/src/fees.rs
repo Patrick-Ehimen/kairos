@@ -3,13 +3,19 @@
 //! One refresh costs an `eth_gasPrice` plus, on OP Stack chains, a single
 //! multicall `eth_call` that reads every data-fee parameter at one block.
 //! Routes are then priced locally from the result.
+//!
+//! The flash-loan premium is read separately, with one `eth_call`
+//! ([`FeeReader::read_flash_loan_fee`]): it changes only by governance vote,
+//! so callers can refresh it far less often than gas fees.
 
 use alloy::eips::BlockId;
 use alloy::primitives::Address;
 use alloy::providers::Provider;
+use alloy::rpc::types::TransactionRequest;
+use alloy::sol_types::SolCall;
 use kairos_core::{
-    ChainFees, ChainProfile, DataFeeConfig, ExecutionFees, KairosError, OpStackFees, OperatorFee,
-    Result,
+    ChainFees, ChainProfile, DataFeeConfig, ExecutionFees, FlashLoanConfig, FlashLoanFee,
+    KairosError, OpStackFees, OperatorFee, Result,
 };
 
 use crate::loader::{call, decode, multicall, optional_call, rpc_err};
@@ -25,6 +31,7 @@ mod abi {
         function blobBaseFeeScalar() external view returns (uint32);
         function operatorFeeScalar() external view returns (uint32);
         function operatorFeeConstant() external view returns (uint64);
+        function FLASHLOAN_PREMIUM_TOTAL() external view returns (uint128);
     }
 }
 
@@ -34,6 +41,7 @@ pub struct FeeReader<P> {
     provider: P,
     multicall: Address,
     data_fee: Option<DataFeeConfig>,
+    flash_loan: FlashLoanConfig,
 }
 
 impl<P: Provider + Clone> FeeReader<P> {
@@ -43,6 +51,38 @@ impl<P: Provider + Clone> FeeReader<P> {
             provider,
             multicall: profile.multicall3,
             data_fee: profile.data_fee.clone(),
+            flash_loan: profile.flash_loan.clone(),
+        }
+    }
+
+    /// The flash-loan lender's current fee. One `eth_call`.
+    ///
+    /// # Errors
+    ///
+    /// [`KairosError::NodeConnectionFailed`] if the call fails or does not
+    /// decode; [`KairosError::ConfigError`] if the lender reports a premium
+    /// above 100%, which means the profile names the wrong contract.
+    pub async fn read_flash_loan_fee(&self) -> Result<FlashLoanFee> {
+        match self.flash_loan {
+            FlashLoanConfig::AaveV3 { pool } => {
+                let request = TransactionRequest::default()
+                    .to(pool)
+                    .input(abi::FLASHLOAN_PREMIUM_TOTALCall {}.abi_encode().into());
+                let out = self
+                    .provider
+                    .call(request)
+                    .await
+                    .map_err(|e| rpc_err("FLASHLOAN_PREMIUM_TOTAL", e))?;
+                let bps = decode::<abi::FLASHLOAN_PREMIUM_TOTALCall>(pool, &out)?;
+                u64::try_from(bps)
+                    .ok()
+                    .and_then(FlashLoanFee::from_bps)
+                    .ok_or_else(|| {
+                        KairosError::ConfigError(format!(
+                            "Aave pool {pool}: flash-loan premium {bps} bps is above 100%"
+                        ))
+                    })
+            }
         }
     }
 
