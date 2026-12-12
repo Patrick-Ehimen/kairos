@@ -268,8 +268,12 @@ pub struct ArbOpportunity {
     pub id: String,
     /// Ordered hops forming a closed cycle.
     pub hops: Vec<ArbHop>,
-    /// Gross profit (final output minus initial input), in wei.
+    /// Profit before the transaction fee, in wei: final output minus the
+    /// amount borrowed minus the flash-loan premium.
     pub total_profit_wei: U256,
+    /// Flash-loan premium on the amount borrowed, in wei. Already subtracted
+    /// from `total_profit_wei`; reported separately for accounting.
+    pub flash_loan_fee_wei: U256,
     /// Estimated total execution gas for the whole route.
     pub total_gas: u64,
     /// Estimated fee of the transaction, by component: execution gas, and

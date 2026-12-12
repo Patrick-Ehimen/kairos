@@ -4,7 +4,8 @@
 //! can encode the exact calldata a route will send, both to size the
 //! transaction for fee estimates and to simulate and submit it.
 
-use alloy::primitives::{Address, Bytes, U256};
+use alloy::consensus::{SignableTransaction, TxEip1559};
+use alloy::primitives::{Address, Bytes, TxKind, U256};
 use alloy::sol_types::SolCall;
 
 use crate::types::SwapStep;
@@ -65,6 +66,26 @@ pub fn execute_arb_calldata(
     }
     .abi_encode()
     .into()
+}
+
+/// Size of the unsigned EIP-1559 transaction carrying `input` on `chain_id`,
+/// the size rollup data fees are priced on.
+///
+/// Sized for the worst case: nonce, gas limit and fee fields at their
+/// widest, so the estimate is never short.
+pub fn worst_case_unsigned_tx_size(chain_id: u64, input: Bytes) -> usize {
+    TxEip1559 {
+        chain_id,
+        nonce: u64::MAX,
+        gas_limit: u64::MAX,
+        max_fee_per_gas: u128::MAX,
+        max_priority_fee_per_gas: u128::MAX,
+        to: TxKind::Call(Address::ZERO),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input,
+    }
+    .payload_len_for_signature()
 }
 
 #[cfg(test)]
