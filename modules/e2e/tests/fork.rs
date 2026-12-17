@@ -48,6 +48,13 @@ const WETH: Address = address!("0x4200000000000000000000000000000000000006");
 const USDC: Address = address!("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 /// Aerodrome volatile WETH/USDC, the pool each scenario moves.
 const AERODROME: Address = address!("0xcDAC0d6c6C59727a65F871236188350531885C43");
+/// The pools the test trades: Uniswap V3 0.05%, Aerodrome volatile and
+/// Slipstream WETH/USDC.
+const FORK_POOLS: [Address; 3] = [
+    address!("0xd0b53D9277642d899DF5C87A3966A349A798F224"),
+    AERODROME,
+    address!("0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59"),
+];
 
 /// Share of the Aerodrome pool's reserve of the token sold that the trader
 /// dumps into it, in basis points. 1% moves its price about 2%, well past
@@ -109,11 +116,20 @@ fn hide_in_panics(url: String) {
 /// with `anvil_revert`, and a nonce remembered from before a rollback is a
 /// gap the transaction would wait behind forever. The wait is bounded so a
 /// transaction that never mines fails the test instead of hanging it.
+///
+/// Fees are set from `eth_gasPrice`, which anvil answers itself. Left unset,
+/// they would be estimated with `eth_feeHistory`, which anvil forwards to the
+/// upstream node for blocks before the fork, and Alchemy refuses it there.
 async fn send(provider: &DynProvider, tx: TransactionRequest) -> TransactionReceipt {
     let from = tx.from.expect("a sender");
     let nonce = provider.get_transaction_count(from).await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    let tx = tx
+        .nonce(nonce)
+        .max_fee_per_gas(gas_price * 2)
+        .max_priority_fee_per_gas(gas_price / 10);
     provider
-        .send_transaction(tx.nonce(nonce))
+        .send_transaction(tx)
         .await
         .unwrap()
         .with_timeout(Some(Duration::from_secs(120)))
@@ -188,6 +204,14 @@ impl Fork {
         // each side still covers about ±29% of price on the 0.05% V3 pool, far
         // more than any arb here moves it, at half the fetching.
         config.sync.tick_window_words = 1;
+        // Only the WETH/USDC venues: the scenarios move that pair, and every
+        // other pool would be fetched slot by slot for nothing.
+        config.pools.retain(|p| FORK_POOLS.contains(&p.address));
+        assert_eq!(
+            config.pools.len(),
+            FORK_POOLS.len(),
+            "a fork pool left the config"
+        );
 
         // Register exactly the protocol ids the pool list uses.
         let mut registry: Vec<_> = config
