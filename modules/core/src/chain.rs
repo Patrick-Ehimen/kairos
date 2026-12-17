@@ -9,6 +9,10 @@
 //! multicall3 = "0xcA11bde05977b3631167028862bE2a173976CA11"
 //! wrapped_native = "0x4200000000000000000000000000000000000006"
 //!
+//! [flash_loan]
+//! kind = "aave_v3"
+//! pool = "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5"
+//!
 //! [data_fee]
 //! kind = "op_stack"
 //! gas_price_oracle = "0x420000000000000000000000000000000000000F"
@@ -30,6 +34,7 @@ use serde::Deserialize;
 
 use crate::error::{KairosError, Result};
 use crate::fees::DataFeeConfig;
+use crate::flash_loan::FlashLoanConfig;
 use crate::types::AmmKind;
 
 /// Settings for one chain.
@@ -46,6 +51,9 @@ pub struct ChainProfile {
     /// Wrapped native token (WETH). Profits are valued in it, since gas is
     /// paid in the native token.
     pub wrapped_native: Address,
+    /// Where routes borrow their input from. Required: every route is
+    /// flash-loan funded, so a chain without a lender cannot be traded.
+    pub flash_loan: FlashLoanConfig,
     /// Where rollup data-fee parameters are read from. `None` for chains
     /// that charge execution gas only.
     #[serde(default)]
@@ -150,6 +158,10 @@ mod tests {
         multicall3 = "0x00000000000000000000000000000000000000ca"
         wrapped_native = "0x00000000000000000000000000000000000000ee"
 
+        [flash_loan]
+        kind = "aave_v3"
+        pool = "0x00000000000000000000000000000000000000aa"
+
         [gas]
         tx_base = 21000
         flashloan = 80000
@@ -167,6 +179,7 @@ mod tests {
         assert_eq!(p.gas.hop(AmmKind::StableSwap), None);
         assert_eq!(p.gas.route_overhead(), 131_000);
         assert_eq!(p.data_fee, None);
+        assert_eq!(p.flash_loan.lender(), Address::with_last_byte(0xaa));
     }
 
     #[test]
@@ -199,6 +212,11 @@ mod tests {
             PROFILE.replace("chain_id = 1337", "chain_id = 0"),
             PROFILE.replace("name = \"test\"", "name = \" \""),
             PROFILE.replace("tx_base = 21000", ""),
+            PROFILE.replace("kind = \"aave_v3\"", "kind = \"balancer\""),
+            PROFILE.replace(
+                "[flash_loan]\n        kind = \"aave_v3\"\n        pool = \"0x00000000000000000000000000000000000000aa\"",
+                "",
+            ),
             format!("{PROFILE}\nunknown = 1"),
         ] {
             assert!(

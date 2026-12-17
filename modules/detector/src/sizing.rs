@@ -1,7 +1,8 @@
-//! Choosing the input amount that maximizes a cycle's gross profit, using
-//! the pools' exact integer quotes.
+//! Choosing the input amount that maximizes a cycle's profit after the
+//! flash-loan premium, using the pools' exact integer quotes.
 
 use alloy::primitives::U256;
+use kairos_core::FlashLoanFee;
 use kairos_dex::Pool;
 use kairos_state::StateSnapshot;
 
@@ -22,20 +23,31 @@ pub(crate) fn quote(snapshot: &StateSnapshot, hops: &[Hop], amount_in: U256) -> 
     Some(amounts)
 }
 
-fn gain(snapshot: &StateSnapshot, hops: &[Hop], amount_in: U256) -> U256 {
+/// What the cycle leaves after repaying a loan of `amount_in` plus its
+/// premium, given the cycle's final output. Zero if it cannot repay.
+pub(crate) fn net_of_loan(output: U256, amount_in: U256, flash: FlashLoanFee) -> U256 {
+    output.saturating_sub(amount_in.saturating_add(flash.premium(amount_in)))
+}
+
+fn gain(snapshot: &StateSnapshot, hops: &[Hop], amount_in: U256, flash: FlashLoanFee) -> U256 {
     quote(snapshot, hops, amount_in)
-        .map(|a| a[a.len() - 1].saturating_sub(amount_in))
+        .map(|a| net_of_loan(a[a.len() - 1], amount_in, flash))
         .unwrap_or_default()
 }
 
-/// Amounts along the cycle at the input that maximizes gross profit, or
-/// `None` if no input is profitable.
+/// Amounts along the cycle at the input that maximizes profit after the
+/// flash-loan premium, or `None` if no input is profitable.
 ///
 /// Profit as a function of input rises, peaks and falls (each hop's output
-/// is concave in its input). A scan over powers of two brackets the peak
-/// across the full `U256` range in about one quote per bit, then a ternary
-/// search narrows the bracket to the exact integer.
-pub(crate) fn optimal(snapshot: &StateSnapshot, hops: &[Hop]) -> Option<Vec<U256>> {
+/// is concave in its input, and the premium is linear in it). A scan over
+/// powers of two brackets the peak across the full `U256` range in about one
+/// quote per bit, then a ternary search narrows the bracket to the exact
+/// integer.
+pub(crate) fn optimal(
+    snapshot: &StateSnapshot,
+    hops: &[Hop],
+    flash: FlashLoanFee,
+) -> Option<Vec<U256>> {
     let mut best: Option<(usize, U256)> = None;
     let mut quoted = false;
     for k in 0..255 {
@@ -49,7 +61,7 @@ pub(crate) fn optimal(snapshot: &StateSnapshot, hops: &[Hop]) -> Option<Vec<U256
             continue;
         };
         quoted = true;
-        let g = amounts[amounts.len() - 1].saturating_sub(x);
+        let g = net_of_loan(amounts[amounts.len() - 1], x, flash);
         if !g.is_zero() && best.is_none_or(|(_, b)| g > b) {
             best = Some((k, g));
         }
@@ -65,7 +77,7 @@ pub(crate) fn optimal(snapshot: &StateSnapshot, hops: &[Hop]) -> Option<Vec<U256
     while hi - lo > U256::from(2) {
         let third = (hi - lo) / U256::from(3);
         let (m1, m2) = (lo + third, hi - third);
-        if gain(snapshot, hops, m1) < gain(snapshot, hops, m2) {
+        if gain(snapshot, hops, m1, flash) < gain(snapshot, hops, m2, flash) {
             lo = m1;
         } else {
             hi = m2;
@@ -74,11 +86,11 @@ pub(crate) fn optimal(snapshot: &StateSnapshot, hops: &[Hop]) -> Option<Vec<U256
     let mut best_x = lo;
     let mut x = lo;
     while x <= hi {
-        if gain(snapshot, hops, x) > gain(snapshot, hops, best_x) {
+        if gain(snapshot, hops, x, flash) > gain(snapshot, hops, best_x, flash) {
             best_x = x;
         }
         x += U256::from(1);
     }
     let amounts = quote(snapshot, hops, best_x)?;
-    (amounts[amounts.len() - 1] > best_x).then_some(amounts)
+    (!net_of_loan(amounts[amounts.len() - 1], best_x, flash).is_zero()).then_some(amounts)
 }

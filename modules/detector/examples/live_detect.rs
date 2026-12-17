@@ -16,7 +16,8 @@ use tokio::time::{Instant, timeout};
 use tracing_subscriber::EnvFilter;
 
 /// How often fee parameters are re-read. Each refresh is an `eth_gasPrice`
-/// plus, on OP Stack chains, one `eth_call`.
+/// plus, on OP Stack chains, one `eth_call`, plus one `eth_call` for the
+/// flash-loan premium.
 const FEE_REFRESH: Duration = Duration::from_secs(60);
 
 #[tokio::main]
@@ -56,8 +57,9 @@ async fn main() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let fee_reader = FeeReader::new(provider.clone(), &profile);
     let mut fees = fee_reader.read().await?;
+    let mut flash_loan = fee_reader.read_flash_loan_fee().await?;
     let mut fees_read_at = Instant::now();
-    println!("fee parameters: {fees:?}");
+    println!("fee parameters: {fees:?}, flash-loan {flash_loan:?}");
     let (mut last_seq, mut scans, mut found) = (0, 0u64, 0u64);
     while let Ok(Ok(())) = timeout(
         deadline.saturating_duration_since(Instant::now()),
@@ -67,21 +69,23 @@ async fn main() -> Result<()> {
     {
         if fees_read_at.elapsed() >= FEE_REFRESH {
             fees = fee_reader.read().await?;
+            flash_loan = fee_reader.read_flash_loan_fee().await?;
             fees_read_at = Instant::now();
         }
         let snap = snapshots.borrow_and_update().clone();
         let changed: Vec<_> = snap.changed_since(last_seq).collect();
         last_seq = snap.seq();
         let started = Instant::now();
-        let opportunities = detector.detect(&snap, &changed, &fees);
+        let opportunities = detector.detect(&snap, &changed, &fees, flash_loan);
         scans += 1;
         for o in &opportunities {
             found += 1;
             println!(
-                "block {} net {} wei (gross {}, execution {} for {} gas, L1 data {}, operator {}) in {:?}: {}",
+                "block {} net {} wei (after loan {}, loan fee {}, execution {} for {} gas, L1 data {}, operator {}) in {:?}: {}",
                 o.block_number,
                 o.net_profit_wei,
                 o.total_profit_wei,
+                o.flash_loan_fee_wei,
                 o.fee.execution_wei,
                 o.total_gas,
                 o.fee.l1_data_wei,

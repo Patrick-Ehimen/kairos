@@ -9,14 +9,17 @@
 //! 2. **Screen** each cycle on marginal rates: it can only be profitable if
 //!    the product of after-fee spot rates exceeds 1.
 //! 3. **Size** survivors with the pools' exact integer quotes, finding the
-//!    input that maximizes gross profit.
-//! 4. **Price** the route in wei: profit is converted to the wrapped native
-//!    token and the transaction's fee is subtracted. The fee comes from the
+//!    input that maximizes profit after the flash-loan premium.
+//! 4. **Price** the route in wei: profit after the premium is converted to
+//!    the wrapped native token and the transaction's fee is subtracted. The fee comes from the
 //!    chain's [`GasModel`], given the profile's execution-gas estimate and
 //!    the size of the exact `executeArb` transaction the route would send,
 //!    so rollup L1 data fees are included.
 //!
 //! These are estimates; simulation remains the authority on real profit.
+//!
+//! When nothing is profitable, [`Detector::near_miss`] reports the cycle
+//! that came closest and the step it failed at, for shadow-mode logging.
 //!
 //! No chain constants live here: tokens and gas come from the
 //! [`ChainProfile`] and [`DetectorConfig`].
@@ -27,11 +30,12 @@ mod sizing;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloy::consensus::{SignableTransaction, TxEip1559};
 use alloy::primitives::aliases::U24;
-use alloy::primitives::{Address, I256, TxKind, U256};
-use kairos_core::executor::execute_arb_calldata;
-use kairos_core::{ArbHop, ArbOpportunity, ChainProfile, GasEstimates, GasModel, SwapStep};
+use alloy::primitives::{Address, I256, U256};
+use kairos_core::executor::{execute_arb_calldata, worst_case_unsigned_tx_size};
+use kairos_core::{
+    ArbHop, ArbOpportunity, ChainProfile, FlashLoanFee, GasEstimates, GasModel, SwapStep,
+};
 use kairos_dex::{AnyPool, Pool};
 use kairos_state::StateSnapshot;
 use serde::Deserialize;
@@ -94,13 +98,15 @@ impl Detector {
     }
 
     /// Profitable cycles through any pool in `changed`, most profitable
-    /// first. `fees` prices each route's transaction; opportunities whose
-    /// net profit is below `min_profit_wei` are dropped.
+    /// first. `fees` prices each route's transaction and `flash_loan` its
+    /// borrowing; opportunities whose net profit is below `min_profit_wei`
+    /// are dropped.
     pub fn detect(
         &self,
         snapshot: &StateSnapshot,
         changed: &[Address],
         fees: &impl GasModel,
+        flash_loan: FlashLoanFee,
     ) -> Vec<ArbOpportunity> {
         let adjacency = Adjacency::new(snapshot);
         let mut found: Vec<ArbOpportunity> = cycles_through(
@@ -112,22 +118,101 @@ impl Detector {
         )
         .into_iter()
         .filter(|cycle| spot_log_return(snapshot, cycle).is_some_and(|r| r > 0.0))
-        .filter_map(|cycle| self.price(snapshot, &cycle, fees))
+        .filter_map(
+            |cycle| match self.price(snapshot, &cycle, fees, flash_loan)? {
+                Priced::Opportunity(o) => Some(o),
+                _ => None,
+            },
+        )
         .filter(|o| o.net_profit_wei >= self.min_profit_wei)
         .collect();
         found.sort_by(|a, b| b.net_profit_wei.cmp(&a.net_profit_wei));
         found
     }
 
+    /// The cycle through `changed` that came closest to an opportunity
+    /// [`Self::detect`] would report, and the step it fell short at. Takes
+    /// the same arguments as `detect`.
+    ///
+    /// A cycle that got further down the pipeline (spot screen, then sizing
+    /// against the flash-loan premium, then the transaction fee, then
+    /// `min_profit_wei`) is closer than one that stopped earlier. Within a
+    /// step, the one with the smallest shortfall in wei wins, or, before
+    /// anything is priced in wei, the one with the best spot edge.
+    ///
+    /// Cycles `detect` would report are skipped, so call this when it found
+    /// nothing. `None` if no cycle runs through `changed` or none can be
+    /// priced.
+    pub fn near_miss(
+        &self,
+        snapshot: &StateSnapshot,
+        changed: &[Address],
+        fees: &impl GasModel,
+        flash_loan: FlashLoanFee,
+    ) -> Option<NearMiss> {
+        let adjacency = Adjacency::new(snapshot);
+        let cycles = cycles_through(
+            &adjacency,
+            snapshot,
+            changed,
+            &self.start_tokens,
+            self.max_hops,
+        );
+        let mut best: Option<NearMiss> = None;
+        for cycle in &cycles {
+            let Some(log_return) = spot_log_return(snapshot, cycle) else {
+                continue;
+            };
+            let shortfall = if log_return <= 0.0 {
+                Shortfall::NoSpotEdge
+            } else {
+                match self.price(snapshot, cycle, fees, flash_loan) {
+                    None => continue,
+                    Some(Priced::BelowPremium) => Shortfall::BelowPremium,
+                    Some(Priced::BelowGas {
+                        profit_wei,
+                        fee_wei,
+                    }) => Shortfall::BelowGas {
+                        profit_wei,
+                        fee_wei,
+                    },
+                    Some(Priced::Opportunity(o)) if o.net_profit_wei < self.min_profit_wei => {
+                        Shortfall::BelowMinProfit {
+                            net_profit_wei: o.net_profit_wei,
+                        }
+                    }
+                    Some(Priced::Opportunity(_)) => continue,
+                }
+            };
+            let candidate = NearMiss {
+                id: cycle_id(snapshot.block(), cycle),
+                block_number: snapshot.block(),
+                pools: cycle.iter().map(|h| h.pool).collect(),
+                spot_edge_bps: log_return.exp_m1() * 10_000.0,
+                shortfall,
+            };
+            if best.as_ref().is_none_or(|b| candidate.is_closer_than(b)) {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    /// Sizes and prices `cycle`. `None` if it cannot be priced: a pool or
+    /// gas estimate is missing, or the start token has no rate to native.
     fn price(
         &self,
         snapshot: &StateSnapshot,
         cycle: &[Hop],
         fees: &impl GasModel,
-    ) -> Option<ArbOpportunity> {
-        let amounts = sizing::optimal(snapshot, cycle)?;
+        flash_loan: FlashLoanFee,
+    ) -> Option<Priced> {
+        let Some(amounts) = sizing::optimal(snapshot, cycle, flash_loan) else {
+            return Some(Priced::BelowPremium);
+        };
         let start = cycle[0].token_in;
-        let gross = amounts[amounts.len() - 1] - amounts[0];
+        let borrowed = amounts[0];
+        let profit = sizing::net_of_loan(amounts[amounts.len() - 1], borrowed, flash_loan);
 
         let mut hops = Vec::with_capacity(cycle.len());
         let mut total_gas = self.gas.route_overhead();
@@ -147,14 +232,20 @@ impl Detector {
             });
         }
 
-        let profit_wei = self.to_native(snapshot, start, gross)?;
+        let profit_wei = self.to_native(snapshot, start, profit)?;
+        let flash_loan_fee_wei = self.to_native(snapshot, start, flash_loan.premium(borrowed))?;
         let fee = fees.fee(total_gas, self.unsigned_tx_size(&hops, amounts[0]));
-        let net_profit_wei = profit_wei.checked_sub(fee.total())?;
-        let pools: Vec<String> = cycle.iter().map(|h| h.pool.to_string()).collect();
-        Some(ArbOpportunity {
-            id: format!("{}:{}", snapshot.block(), pools.join(">")),
+        let Some(net_profit_wei) = profit_wei.checked_sub(fee.total()) else {
+            return Some(Priced::BelowGas {
+                profit_wei,
+                fee_wei: fee.total(),
+            });
+        };
+        Some(Priced::Opportunity(ArbOpportunity {
+            id: cycle_id(snapshot.block(), cycle),
             hops,
             total_profit_wei: profit_wei,
+            flash_loan_fee_wei,
             total_gas,
             fee,
             net_profit_wei,
@@ -162,13 +253,12 @@ impl Detector {
             timestamp_ns: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as i64),
-        })
+        }))
     }
 
     /// Size of the unsigned `executeArb` transaction for `hops`, borrowing
-    /// `amount_in` of the first hop's input token. Sized for the worst case:
-    /// nonce, gas limit and fee fields at their widest, so the estimate is
-    /// never short.
+    /// `amount_in` of the first hop's input token, with every variable field
+    /// at its widest so the estimate is never short.
     fn unsigned_tx_size(&self, hops: &[ArbHop], amount_in: U256) -> usize {
         // Every family the detector prices is encoded by the executor, so
         // steps carry no calldata of their own.
@@ -184,18 +274,7 @@ impl Detector {
             })
             .collect();
         let input = execute_arb_calldata(&steps, hops[0].token_in, amount_in, U256::MAX, U256::MAX);
-        TxEip1559 {
-            chain_id: self.chain_id,
-            nonce: u64::MAX,
-            gas_limit: u64::MAX,
-            max_fee_per_gas: u128::MAX,
-            max_priority_fee_per_gas: u128::MAX,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            access_list: Default::default(),
-            input,
-        }
-        .payload_len_for_signature()
+        worst_case_unsigned_tx_size(self.chain_id, input)
     }
 
     /// Gas of one hop, including initialized ticks crossed for
@@ -230,6 +309,106 @@ impl Detector {
             })?;
         f64_to_u256(u256_to_f64(amount) * rate)
     }
+}
+
+/// Outcome of sizing and pricing one cycle.
+enum Priced {
+    /// No input leaves anything after repaying the loan and its premium.
+    BelowPremium,
+    /// Profitable after the premium, but the transaction fee is larger.
+    BelowGas { profit_wei: U256, fee_wei: U256 },
+    /// Profitable after the transaction fee; `min_profit_wei` not yet
+    /// applied.
+    Opportunity(ArbOpportunity),
+}
+
+/// The cycle that came closest to an opportunity in one snapshot, from
+/// [`Detector::near_miss`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearMiss {
+    /// `block:pool>pool>…`, as in [`ArbOpportunity::id`].
+    pub id: String,
+    pub block_number: u64,
+    /// Pools in trading order.
+    pub pools: Vec<Address>,
+    /// Return of the cycle's after-fee spot rates, in basis points: what an
+    /// infinitesimal trade would make before the flash-loan premium, price
+    /// impact and gas. Negative if it loses even then.
+    pub spot_edge_bps: f64,
+    /// The step the cycle fell short at.
+    pub shortfall: Shortfall,
+}
+
+/// Where a cycle stopped short of being an opportunity, in pipeline order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortfall {
+    /// Pool fees cancel any price difference: the cycle loses even on an
+    /// infinitesimal trade.
+    NoSpotEdge,
+    /// A spot edge exists, but at every size price impact and the
+    /// flash-loan premium consume it.
+    BelowPremium,
+    /// Profitable after the premium, but the transaction fee is larger.
+    BelowGas { profit_wei: U256, fee_wei: U256 },
+    /// Profitable after the transaction fee, but below the configured
+    /// `min_profit_wei`.
+    BelowMinProfit { net_profit_wei: U256 },
+}
+
+impl Shortfall {
+    /// Pipeline step reached: later is closer to an opportunity.
+    fn step(self) -> u8 {
+        match self {
+            Self::NoSpotEdge => 0,
+            Self::BelowPremium => 1,
+            Self::BelowGas { .. } => 2,
+            Self::BelowMinProfit { .. } => 3,
+        }
+    }
+
+    /// Short name for logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoSpotEdge => "no_spot_edge",
+            Self::BelowPremium => "below_premium",
+            Self::BelowGas { .. } => "below_gas",
+            Self::BelowMinProfit { .. } => "below_min_profit",
+        }
+    }
+}
+
+impl NearMiss {
+    /// Whether `self` came closer to an opportunity than `other`: it reached
+    /// a later step, or the same step with a smaller shortfall.
+    pub fn is_closer_than(&self, other: &Self) -> bool {
+        use std::cmp::Ordering;
+        match self.shortfall.step().cmp(&other.shortfall.step()) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => match (self.shortfall, other.shortfall) {
+                (
+                    Shortfall::BelowGas {
+                        profit_wei: p,
+                        fee_wei: f,
+                    },
+                    Shortfall::BelowGas {
+                        profit_wei: op,
+                        fee_wei: of,
+                    },
+                ) => f - p < of - op,
+                (
+                    Shortfall::BelowMinProfit { net_profit_wei: n },
+                    Shortfall::BelowMinProfit { net_profit_wei: on },
+                ) => n > on,
+                _ => self.spot_edge_bps > other.spot_edge_bps,
+            },
+        }
+    }
+}
+
+fn cycle_id(block: u64, cycle: &[Hop]) -> String {
+    let pools: Vec<String> = cycle.iter().map(|h| h.pool.to_string()).collect();
+    format!("{block}:{}", pools.join(">"))
 }
 
 /// `Σ ln(rate)` over the cycle's after-fee spot rates; positive means the

@@ -16,3 +16,5 @@ kairos-dex.workspace = true
 kairos-state.workspace = true
 kairos-sim.workspace = true
 kairos-detector.workspace = true
+alloy = { workspace = true, features = ["node-bindings"] }
+tokio.workspace = true
