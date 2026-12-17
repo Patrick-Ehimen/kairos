@@ -61,16 +61,17 @@ impl FlashLoanFee {
 
     /// Premium owed on a loan of `amount`, in the borrowed token's raw units.
     ///
-    /// Rounds half up, as Aave V3's `percentMul` does:
-    /// `(amount × bps + 5000) / 10000`. Computed without overflow for any
-    /// `amount`.
+    /// Rounds up, as the Aave V3 pool charges it (`percentMulCeil`):
+    /// `ceil(amount × bps / 10000)`. A fork test caught the difference from
+    /// half-up rounding: a loan whose exact premium ended in .2005 was
+    /// charged the next wei. Computed without overflow for any `amount`.
     pub fn premium(&self, amount: U256) -> U256 {
         let bps = U256::from(self.premium_bps);
         let whole = U256::from(BPS);
-        // amount = q·10000 + r, so (amount·bps + 5000)/10000
-        // = q·bps + (r·bps + 5000)/10000 exactly.
+        // amount = q·10000 + r, so ceil(amount·bps/10000)
+        // = q·bps + ceil(r·bps/10000) exactly.
         let (q, r) = amount.div_rem(whole);
-        q * bps + (r * bps + whole / U256::from(2)) / whole
+        q * bps + (r * bps).div_ceil(whole)
     }
 }
 
@@ -80,12 +81,12 @@ mod tests {
 
     /// Aave's formula, computed directly for inputs small enough not to
     /// overflow.
-    fn percent_mul(amount: u128, bps: u128) -> u128 {
-        (amount * bps + 5_000) / 10_000
+    fn percent_mul_ceil(amount: u128, bps: u128) -> u128 {
+        (amount * bps).div_ceil(10_000)
     }
 
     #[test]
-    fn premium_matches_aave_percent_mul() {
+    fn premium_matches_aave_percent_mul_ceil() {
         let fee = FlashLoanFee::from_bps(5).unwrap();
         for amount in [
             0u128,
@@ -95,12 +96,13 @@ mod tests {
             1_999,
             2_000,
             10_000,
+            12_001,
             123_456_789,
             10u128.pow(24),
         ] {
             assert_eq!(
                 fee.premium(U256::from(amount)),
-                U256::from(percent_mul(amount, 5)),
+                U256::from(percent_mul_ceil(amount, 5)),
                 "amount {amount}"
             );
         }
@@ -133,5 +135,15 @@ mod tests {
                 .parse::<Address>()
                 .unwrap()
         );
+    }
+
+    /// The loan from the Base fork test that exposed half-up rounding: its
+    /// exact premium is …221.2005 wei, and Aave charged …222.
+    #[test]
+    fn premium_matches_a_loan_charged_on_base() {
+        let fee = FlashLoanFee::from_bps(5).unwrap();
+        let amount: U256 = "1449168433542442401".parse().unwrap();
+        let charged: U256 = "724584216771222".parse().unwrap();
+        assert_eq!(fee.premium(amount), charged);
     }
 }
