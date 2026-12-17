@@ -398,3 +398,109 @@ fn premium_shrinks_the_optimal_size_to_the_net_maximum() {
         assert!(net(x - delta).unwrap() <= best);
     }
 }
+
+// ---- near misses ----
+
+#[test]
+fn near_miss_without_a_spot_edge() {
+    // 0.3% + 0.3% fees exceed a 0.5% spread: 2010/2000 × 0.997² ≈ 0.99898.
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2010)]);
+    let m = detector(DetectorConfig::default())
+        .near_miss(&snap, &all(&snap), &FREE, NO_LOAN_FEE)
+        .unwrap();
+    assert_eq!(m.shortfall, Shortfall::NoSpotEdge);
+    // The better direction sells WETH where it is dear: about -10 bps.
+    assert_eq!(m.pools, [Address::repeat_byte(2), Address::repeat_byte(1)]);
+    assert!((m.spot_edge_bps + 10.2).abs() < 0.1, "{}", m.spot_edge_bps);
+    assert_eq!(m.block_number, 100);
+}
+
+#[test]
+fn near_miss_below_the_premium() {
+    // About 39 bps of edge against a 40 bps premium.
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2020)]);
+    let m = detector(DetectorConfig::default())
+        .near_miss(&snap, &all(&snap), &FREE, loan_fee(40))
+        .unwrap();
+    assert_eq!(m.shortfall, Shortfall::BelowPremium);
+    assert!((m.spot_edge_bps - 39.0).abs() < 1.0, "{}", m.spot_edge_bps);
+}
+
+#[test]
+fn near_miss_below_gas_reports_profit_and_fee() {
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
+    let d = detector(DetectorConfig::default());
+    let profit = d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)[0].total_profit_wei;
+    let gas_price_wei = (profit / U256::from(251_000u64) + U256::from(1)).to::<u128>();
+    let fees = ExecutionFees { gas_price_wei };
+    assert!(d.detect(&snap, &all(&snap), &fees, NO_LOAN_FEE).is_empty());
+
+    let m = d.near_miss(&snap, &all(&snap), &fees, NO_LOAN_FEE).unwrap();
+    let Shortfall::BelowGas {
+        profit_wei,
+        fee_wei,
+    } = m.shortfall
+    else {
+        panic!("{m:?}");
+    };
+    assert_eq!(profit_wei, profit);
+    assert_eq!(fee_wei, U256::from(251_000u64) * U256::from(gas_price_wei));
+    assert!(fee_wei > profit_wei);
+}
+
+#[test]
+fn near_miss_below_min_profit() {
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
+    let net = detector(DetectorConfig::default()).detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE)[0]
+        .net_profit_wei;
+    let d = detector(DetectorConfig {
+        min_profit_wei: net + U256::from(1),
+        ..Default::default()
+    });
+    let m = d.near_miss(&snap, &all(&snap), &FREE, NO_LOAN_FEE).unwrap();
+    assert_eq!(
+        m.shortfall,
+        Shortfall::BelowMinProfit {
+            net_profit_wei: net
+        }
+    );
+}
+
+#[test]
+fn near_miss_skips_what_detect_reports() {
+    // One direction is an opportunity; the near miss is the other one.
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2040)]);
+    let d = detector(DetectorConfig::default());
+    let found = d.detect(&snap, &all(&snap), &FREE, NO_LOAN_FEE);
+    let m = d.near_miss(&snap, &all(&snap), &FREE, NO_LOAN_FEE).unwrap();
+    assert_ne!(m.id, found[0].id);
+    assert_eq!(m.shortfall, Shortfall::NoSpotEdge);
+}
+
+#[test]
+fn near_miss_prefers_the_step_reached_then_the_smallest_gap() {
+    let miss = |shortfall, spot_edge_bps| NearMiss {
+        id: String::new(),
+        block_number: 0,
+        pools: Vec::new(),
+        spot_edge_bps,
+        shortfall,
+    };
+    let gas = |profit: u64, fee: u64| Shortfall::BelowGas {
+        profit_wei: U256::from(profit),
+        fee_wei: U256::from(fee),
+    };
+    // A later step wins whatever the spot edge.
+    assert!(miss(Shortfall::BelowPremium, 1.0).is_closer_than(&miss(Shortfall::NoSpotEdge, 9.0)));
+    assert!(miss(gas(1, 100), 1.0).is_closer_than(&miss(Shortfall::BelowPremium, 9.0)));
+    // Within a step: the larger spot edge, or the smaller shortfall in wei.
+    assert!(miss(Shortfall::NoSpotEdge, -1.0).is_closer_than(&miss(Shortfall::NoSpotEdge, -5.0)));
+    assert!(miss(gas(90, 100), 1.0).is_closer_than(&miss(gas(10, 30), 9.0)));
+}
+
+#[test]
+fn near_miss_needs_a_cycle_through_changed() {
+    let snap = snapshot(vec![usdc_weth(1, 2000), usdc_weth(2, 2010)]);
+    let d = detector(DetectorConfig::default());
+    assert!(d.near_miss(&snap, &[], &FREE, NO_LOAN_FEE).is_none());
+}
