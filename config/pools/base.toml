@@ -15,6 +15,12 @@
 # for shadow mode, which never submits, but must be replaced before live
 # execution.
 
+[sync]
+# Alchemy's free tier refuses eth_getLogs over more than 10 blocks (seen live
+# 2026-12-12). With the default 300 s audit that is 15 requests per audit on
+# Base's 2 s blocks. Raise it on a paid plan.
+max_log_range = 10
+
 # Uniswap V3 WETH/USDC, 0.05%.
 [[pool]]
 address = "0xd0b53D9277642d899DF5C87A3966A349A798F224"
