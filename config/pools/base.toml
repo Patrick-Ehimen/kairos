@@ -1,16 +1,29 @@
 # Pools tracked on Base. Load with `StateConfig::load`.
 #
-# Each address was found through its factory's getPool and checked against a
-# live Base node (2026-11-25): the pool's token0/token1, fee and tick spacing
-# and its event topics matched what the loader expects.
+# Each address was found through its factory's getPool (getPair for Uniswap
+# V2) and checked against a live Base node: the first three on 2026-11-25,
+# the rest on 2026-12-17, chosen from every fee tier and tick spacing of
+# each pair as the pools holding real liquidity.
 #
 #   Uniswap V3 factory           0x33128a8fC17869897dcE68Ed026d694621f6FDfD
+#   Uniswap V2 factory           0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6
 #   Aerodrome PoolFactory        0x420DD381b31aEf6683db6B902084cB0FFECe40Da
 #   Aerodrome Slipstream factory 0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A
-#   WETH 0x4200000000000000000000000000000000000006 (18 decimals)
-#   USDC 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (6 decimals)
 #
-# PLACEHOLDER: protocol_id values. They must equal the ids assigned in the
+#   WETH    0x4200000000000000000000000000000000000006 (18 decimals)
+#   USDC    0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 (6)
+#   cbBTC   0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf (8)
+#   AERO    0x940181a94A35A4569E4529A3CDfB74e38FD98631 (18)
+#   VIRTUAL 0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b (18)
+#   cbETH   0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22 (18)
+#   wstETH  0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 (18)
+#
+# Routes start and end in WETH (the detector's default start token), so a
+# pair without WETH, such as USDC/cbBTC, only trades inside a triangle like
+# WETH > USDC > cbBTC > WETH.
+#
+# PLACEHOLDER: protocol_id values (1 Uniswap V3, 2 Aerodrome volatile,
+# 3 Slipstream, 4 Uniswap V2). They must equal the ids assigned in the
 # KairosExecutor registry on Base, which is not deployed yet. They are fine
 # for shadow mode, which never submits, but must be replaced before live
 # execution.
@@ -36,5 +49,191 @@ protocol_id = 2
 # Aerodrome Slipstream WETH/USDC, tick spacing 100 (dynamic fee).
 [[pool]]
 address = "0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59"
+kind = "slipstream"
+protocol_id = 3
+
+# ---- WETH/USDC ----
+
+# Uniswap V3 WETH/USDC, 0.01%.
+[[pool]]
+address = "0xb4CB800910B228ED3d0834cF79D697127BBB00e5"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Uniswap V3 WETH/USDC, 0.30%.
+[[pool]]
+address = "0x6c561B446416E1A00E8E93E221854d6eA4171372"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Uniswap V2 WETH/USDC, 0.30%.
+[[pool]]
+address = "0x88A43bbDF9D098eEC7bCEda4e2494615dfD9bB9C"
+kind = "uniswap_v2"
+protocol_id = 4
+fee_ppm = 3000
+
+# ---- WETH/cbBTC ----
+
+# Uniswap V3 WETH/cbBTC, 0.05%.
+[[pool]]
+address = "0x7AeA2E8A3843516afa07293a10Ac8E49906dabD1"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Uniswap V3 WETH/cbBTC, 0.30%.
+[[pool]]
+address = "0x8c7080564B5A792A33Ef2FD473fbA6364d5495e5"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Aerodrome volatile WETH/cbBTC.
+[[pool]]
+address = "0x2578365B3dfA7FfE60108e181EFb79FeDdec2319"
+kind = "aerodrome_v2"
+protocol_id = 2
+
+# Slipstream WETH/cbBTC, tick spacing 100.
+[[pool]]
+address = "0x70aCDF2Ad0bf2402C957154f944c19Ef4e1cbAE1"
+kind = "slipstream"
+protocol_id = 3
+
+# ---- USDC/cbBTC (triangles through WETH) ----
+
+# Uniswap V3 USDC/cbBTC, 0.05%.
+[[pool]]
+address = "0xfBB6Eed8e7aa03B138556eeDaF5D271A5E1e43ef"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Uniswap V3 USDC/cbBTC, 0.30%.
+[[pool]]
+address = "0xeC558e484cC9f2210714E345298fdc53B253c27D"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Slipstream USDC/cbBTC, tick spacing 100.
+[[pool]]
+address = "0x4e962BB3889Bf030368F56810A9c96B83CB3E778"
+kind = "slipstream"
+protocol_id = 3
+
+# Slipstream USDC/cbBTC, tick spacing 2000.
+[[pool]]
+address = "0x3e66e55e97ce60096f74b7C475e8249f2D31a9fb"
+kind = "slipstream"
+protocol_id = 3
+
+# ---- WETH/AERO ----
+
+# Uniswap V3 WETH/AERO, 0.30%.
+[[pool]]
+address = "0x3d5D143381916280ff91407FeBEB52f2b60f33Cf"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Uniswap V3 WETH/AERO, 1%.
+[[pool]]
+address = "0x0D5959a52E7004b601f0bE70618D01aC3cDce976"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Aerodrome volatile WETH/AERO.
+[[pool]]
+address = "0x7f670f78B17dEC44d5Ef68a48740b6f8849cc2e6"
+kind = "aerodrome_v2"
+protocol_id = 2
+
+# Slipstream WETH/AERO, tick spacing 200.
+[[pool]]
+address = "0x82321f3BEB69f503380D6B233857d5C43562e2D0"
+kind = "slipstream"
+protocol_id = 3
+
+# ---- USDC/AERO (triangles through WETH) ----
+
+# Aerodrome volatile USDC/AERO.
+[[pool]]
+address = "0x6cDcb1C4A4D1C3C6d054b27AC5B77e89eAFb971d"
+kind = "aerodrome_v2"
+protocol_id = 2
+
+# Uniswap V3 USDC/AERO, 0.05%.
+[[pool]]
+address = "0xE5B5f522E98B5a2baAe212d4dA66b865B781DB97"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Slipstream USDC/AERO, tick spacing 2000.
+[[pool]]
+address = "0xBE00fF35AF70E8415D0eB605a286D8A45466A4c1"
+kind = "slipstream"
+protocol_id = 3
+
+# ---- WETH/VIRTUAL ----
+
+# Uniswap V3 WETH/VIRTUAL, 0.05%.
+[[pool]]
+address = "0x9c087Eb773291e50CF6c6a90ef0F4500e349B903"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Uniswap V3 WETH/VIRTUAL, 0.30%.
+[[pool]]
+address = "0x1D4daB3f27C7F656b6323C1D6Ef713b48A8f72F1"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Aerodrome volatile WETH/VIRTUAL.
+[[pool]]
+address = "0x21594b992F68495dD28d605834b58889d0a727c7"
+kind = "aerodrome_v2"
+protocol_id = 2
+
+# Slipstream WETH/VIRTUAL, tick spacing 200.
+[[pool]]
+address = "0xC200F21EfE67c7F41B81A854c26F9cdA80593065"
+kind = "slipstream"
+protocol_id = 3
+
+# Uniswap V2 WETH/VIRTUAL, 0.30%.
+[[pool]]
+address = "0xE31c372a7Af875b3B5E0F3713B17ef51556da667"
+kind = "uniswap_v2"
+protocol_id = 4
+fee_ppm = 3000
+
+# ---- WETH/cbETH ----
+
+# Aerodrome volatile WETH/cbETH.
+[[pool]]
+address = "0x44Ecc644449fC3a9858d2007CaA8CFAa4C561f91"
+kind = "aerodrome_v2"
+protocol_id = 2
+
+# Slipstream WETH/cbETH, tick spacing 1.
+[[pool]]
+address = "0x47cA96Ea59C13F72745928887f84C9F52C3D7348"
+kind = "slipstream"
+protocol_id = 3
+
+# ---- WETH/wstETH ----
+
+# Uniswap V3 WETH/wstETH, 0.01%.
+[[pool]]
+address = "0x20E068D76f9E90b90604500B84c7e19dCB923e7e"
+kind = "uniswap_v3"
+protocol_id = 1
+
+# Aerodrome volatile WETH/wstETH.
+[[pool]]
+address = "0xA6385c73961dd9C58db2EF0c4EB98cE4B60651e8"
+kind = "aerodrome_v2"
+protocol_id = 2
+
+# Slipstream WETH/wstETH, tick spacing 1.
+[[pool]]
+address = "0x861A2922bE165a5Bd41b1E482B49216b465e1B5F"
 kind = "slipstream"
 protocol_id = 3
